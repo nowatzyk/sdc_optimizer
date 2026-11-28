@@ -161,24 +161,21 @@ bin_ellipsoid_fit::bin_ellipsoid_fit(FILE* rfp, vector<const_parameter *>& op, p
     warn_high = 0;                              // No warnings issued so far
     warn_low = 0;
     
-    explore(x_start);                           // Explore the starting configuration
-
+    //
+    // Note: the initial exploration (explore() + estimate_initial_e_params()) used to be done here.
+    //       It was moved into run() because the plan, which controls the number of rays, probes
+    //       per ray and candidates, is not known until run() is called. Doing the exploration here
+    //       meant the plan's budget for iteration 0 was never applied.
+    //
     n_e_params = 2 + 2*n_dim + ((n_dim > 2) ? (n_dim - 2) : 0);
     e_params = new double[n_e_params];
-
-    estimate_initial_e_params();                // make up an initial fit parameter estimate
 
     e_fit = new nl_lsq_fit(n_e_params, n_dim, 1,
                            bef_function_ptr, bef_diff_function_ptr, bef_param_ok, n_dim, 0);
     e_fit_sa = new nl_lsq_fit(n_e_params - 1, n_dim, 1,
                            bef_function_ptr_sa, bef_diff_function_ptr_sa, bef_param_ok_sa, n_dim, 0);
 
-    //
-    // Record wall-clock time and simulation count at end of construction so
-    // run() can estimate how long the remaining iterations will take.
-    //
-    clock_gettime(CLOCK_MONOTONIC, &t_ctor_end_);
-    n_ctor_sims_ = exp_pnts->size();
+    n_ctor_sims_ = 0;                           // set in run(), after the initial exploration
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -197,16 +194,32 @@ void bin_ellipsoid_fit::run(const bef_plan &plan)
     // If the plan has no budget (default-constructed), keep the constructor defaults
     // to preserve backwards compatibility.
     //
-    if (plan.n_extra_rays > 0) {
+    // Note: the ray count is only taken from the plan if a budget was given (finalise() derived it);
+    //       a default-constructed plan has n_extra_rays == 0 and keeps the constructor default.
+    //       The other knobs always have sensible values in the plan, so they are always applied.
+    //
+    if (plan.sim_budget > 0) {
         if (plan.n_extra_rays > n_rays) {
             delete[] ray_dirs;
             ray_dirs = new double[plan.n_extra_rays * n_dim];
         }
-        n_rays         = plan.n_extra_rays;
-        n_candidates   = plan.n_candidates;
+        n_rays         = plan.n_extra_rays;     // may legitimately be 0 for a tight budget
         n_probes_p_ray = plan.n_probes_per_ray;
-        outlier_frac   = plan.outlier_frac;
     }
+    n_candidates   = plan.n_candidates;
+    outlier_frac   = plan.outlier_frac;
+
+    //
+    // Initial exploration (iteration 0). Timed so that the remaining run time can be estimated.
+    // (The t_ctor_* / n_ctor_sims_ names are historical: they now bracket this exploration.)
+    //
+    clock_gettime(CLOCK_MONOTONIC, &t_ctor_start_);
+    unsigned n_pnts_before = exp_pnts->size();
+    explore(x_start);                           // Explore the starting configuration
+    clock_gettime(CLOCK_MONOTONIC, &t_ctor_end_);
+    n_ctor_sims_ = exp_pnts->size() - n_pnts_before;
+
+    estimate_initial_e_params();                // make up an initial fit parameter estimate
 
 #ifdef _BIN_EFIT_DEBUG_
     plan.print(stdout, n_dim);
@@ -281,7 +294,7 @@ void bin_ellipsoid_fit::run(const bef_plan &plan)
                 fprintf(of, "%.5lg ", opt_params[j]->map_01_to_parm(exp_pnts->value(i)[j]));
 
             fprintf(of, "%u %.5lg %u %u %u %u\n", (exp_pnts->meta(i) & bef_pnt_value) != 0ull,
-                    e_fit->eval(exp_pnts->value(i)), (exp_pnts->meta(i) & bef_pnt_outlier) != 0ull,
+                    bef_function_ptr[0](exp_pnts->value(i), e_params, n_dim), (exp_pnts->meta(i) & bef_pnt_outlier) != 0ull,
                     (exp_pnts->meta(i) & bef_pnt_synth) != 0ull, (exp_pnts->meta(i) & bef_pnt_squashed) != 0ull,
                     (exp_pnts->meta(i) & bef_convexified) != 0ull);
         }
@@ -568,8 +581,9 @@ void bin_ellipsoid_fit::ray_search_mode1(double ds, double de, double *pnt, doub
         if (!fail_found) {
             if (eval_pnt(probe_pnt) == 0) {     // Evidence of non-convexity: a interior fail
                 fail_found = 1;
-                if ((n_probes - i) > 0)         // there is probe-point buget left to locate the boundary better
-                    ray_search_mode0(ds - dd, ds, pnt, dir, n_probes - i);
+                if ((n_probes - i - 1) > 0)     // there is probe-point buget left to locate the boundary better
+                    ray_search_mode0(ds - dd, ds, pnt, dir, n_probes - i - 1);
+                                                // (-1: probe <i> was just spent on this evaluation)
             }
         } else {
 #ifdef _ADD_SYNTHETIC_FAILS_
@@ -910,7 +924,9 @@ void bin_ellipsoid_fit::derive_solution(lm_solution &sol)
         for (unsigned i = 0; i < n_e_params; i++)
             ps.param_init[i] = sol.param_final[i];
         
-        if (sol.pok_fail != 0) {                    // Did the final parameter set pass bef_param_ok[_sa]()?
+        if ((sol.ec == -3) && (sol.pok_fail != 0)) { // Did the final parameter set pass bef_param_ok[_sa]()?
+                                                    // Note: param_recovery() asserts ec == -3; pok_fail is a
+                                                    //       global that may be stale for other ec values.
             //
             // NO: initiate recovery
             //
@@ -1145,7 +1161,7 @@ void bin_ellipsoid_fit::de_duplicate()
     // Note: This is an O(n^2) operation, but n is rather small, so no worries.
     //
 {
-    for (unsigned i = 0; i < (solutions.size() - 1); i++) {
+    for (unsigned i = 0; (i + 1) < solutions.size(); i++) {   // (size() - 1 would underflow if empty)
         unsigned i_sa = solutions[i].a_init > 0.0;
         for (unsigned j = i + 1; j < solutions.size(); j++) {
             if (i_sa != (solutions[j].a_init > 0.0))
@@ -1168,6 +1184,7 @@ void bin_ellipsoid_fit::de_duplicate()
                 delete[] solutions[j].param_init;
                 delete[] solutions[j].param_final;
                 solutions.erase(solutions.begin() + j);
+                j--;                            // erase() shifted the next element into slot j: re-test it
             }
         }
     }
@@ -1247,7 +1264,8 @@ int bin_ellipsoid_fit::solve()
     }
     if (s_sel < 0) {
         for (unsigned i = 0; i < solutions.size(); i++)
-            if (min_param_recovery(solutions[i].param_final, solutions[i].a_incr > 0.0)) {
+            if (min_param_recovery(solutions[i].param_final, solutions[i].a_init > 0.0)) {
+                                        // Note: sans-a is signalled by a_init > 0, not a_incr > 0
                 s_sel = i;
                 break;
             }
@@ -1353,6 +1371,11 @@ void bin_ellipsoid_fit::solve_one(lm_solution &sol)
     sol.ec = ec;
     sol.pok_fail = get_bef_param_nOK_reason();
     
+    if (sans_a)                                 // e_fit_sa->get_params() writes only n_e_params-1 values:
+        sol.param_final[n_e_params - 1] = a - sol.a_incr;   // record the <a> that was actually used last
+                                                // (otherwise this slot is uninitialized heap memory that
+                                                //  is copied into e_params when this solution is selected)
+    
     for (unsigned i = 0; i < n_e_params; i++)   // Copy the new parameter set
         e_params[i] = sol.param_final[i];
     for (unsigned i = 0; i < n_dim; i++)        // Debug and other code need x_start to be the e-center
@@ -1438,7 +1461,13 @@ void bin_ellipsoid_fit::reject_outliers()
 #endif
 
         double f_act = (exp_pnts->meta(i) & bef_pnt_value) ? 1.0 : 0.0;  // actual value
-        double f_fit = e_fit->eval(exp_pnts->value(i)); // fitted value
+        //
+        // Note: e_fit->eval() must not be used here: it evaluates with the parameters left inside the
+        //       e_fit object by the last fit-all LM run, which generally is NOT the solution selected by
+        //       solve() (that may be a sans-a solution, or a fit-all run that ended with ec == -3 and
+        //       constraint-violating parameters). Evaluate the selected ellipsoid in e_params instead.
+        //
+        double f_fit = bef_function_ptr[0](exp_pnts->value(i), e_params, n_dim); // fitted value
         
         o_rec[noc].discrepancy = fabs(f_act - f_fit);
         o_rec[noc].ep_index = i;
@@ -1821,6 +1850,8 @@ void bin_ellipsoid_fit::print_one(unsigned ix, unsigned iy, FILE *of, double z_c
     
     for (unsigned i = 0; i < exp_pnts->size(); i++) {
         
+        // The upper left triangulr set of plots shoe only the inside points,
+        // while the other set only show the outside points.
         if ((ix < iy) != is_inside_ellipsoid(e_params, n_dim, exp_pnts->value(i)))
             continue;
         
@@ -1865,6 +1896,7 @@ void bin_ellipsoid_fit::print_one(unsigned ix, unsigned iy, FILE *of, double z_c
                 continue;                                       // Ignore other
         }
         
+        // Tbd
         double x = xo + exp_pnts->value(i)[ix] * (double) print_all_s_size;
         double y = yo + exp_pnts->value(i)[iy] * (double) print_all_s_size;
         
