@@ -264,7 +264,7 @@ double time_series::edge_search(unsigned int from, unsigned int to, double min_c
     val_bgn = data[win_bgn];
     val_end = data[win_end];
     
-    while (((win_bgn - 1) >= from) && ((win_end + 1) < to)) {  // The window extension loop
+    while ((win_bgn > from) && ((win_end + 1) < to)) {  // The window extension loop
         double d_bgn = val_bgn - data[win_bgn - 1];
         double d_end = data[win_end + 1] - val_end;
         if ( ((d_bgn < 0) == is_rising) ||          // end of monotonicity reached ?
