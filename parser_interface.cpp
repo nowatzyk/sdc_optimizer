@@ -236,6 +236,7 @@ void define_param_pwl(char *name, char *pattern_name,
 
 void define_param_constant(char *name, double value, void *rng, unsigned flags)
 // Defines a new constant type parameter that might be tunable
+// see grammar (parser.y) for the definitions and values of the flags argument.
 {
     if (parameter::find_parameter(name) != nullptr) {
         fprintf(stderr, "Line %d: redefinition of '%s'\n", yylineno, name);
@@ -267,6 +268,33 @@ void define_param_constant(char *name, double value, void *rng, unsigned flags)
         return;
     }
     
+    if (name[0] == '$') {
+        //
+        // This is an assignment to a global system variable
+        //
+        if ((rng != nullptr) || (flags != 0)) {
+            fprintf(stderr, "Line %d: a control variable assigment cannot have a range or attributes\n", yylineno);
+            yy_n_parse_err += 1;
+            return;
+        }
+        int ec = set_global_constant(name + 1 , value);
+        if (ec != 0) {
+            if (ec == 1)
+                fprintf(stderr, "Line %d: %s is not a defined control\n", yylineno, name);
+            else
+                fprintf(stderr, "Line %d: %s out of acceptable range\n", yylineno, name);
+            yy_n_parse_err += 1;
+            return;
+        }
+        
+        return;         // Done! No need to create a parameter object
+        //
+        // Supporting dynamically changed control variables is a can of worm that I don't want to open.
+        // Bailing out here has the side effect that double assignments to control variables are not 
+        // detected. That can lead to a silent error when the assigments disagree and the last one overrides
+        // earlier ones. I think that is OK. This mechanism should not see use often.
+        //
+    }
     new const_parameter(name, value, v_min, v_max, flags & 1, (flags >> 2) & 1, (flags >> 1) & 1);
 }
 

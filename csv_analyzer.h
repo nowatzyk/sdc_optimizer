@@ -11,3 +11,4 @@ extern const char* BAY_OPT_OBJECTIVE;       // Keyword to define the objective f
 
 void run_josim();                           // Execute one simulation run 
 
+int set_global_constant(const char *name, double value); // Functuion to alter global constants

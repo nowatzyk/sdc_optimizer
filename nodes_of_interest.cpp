@@ -34,7 +34,7 @@ double       sim_time_incr       = 0.0;
 
 const double edge_search_min_chg = 0.6667;  // For an edge search on a phase, this is the min change required
                                             // to be considered an edge (in fractions of a turn, = 2PI phase)
-const double edge_search_t_win = 10.0e-12;  // max edge transition time 10 pico-seconds
+double       edge_search_t_win = 10.0e-12;  // max edge transition time 10 pico-seconds
 const double edge_search_slope_frac = 1.0;  // Defines the fraction of the min_chg (see above) that is used to
                                             // to determine the transition point
 
@@ -804,6 +804,10 @@ double match_r_edg  (void *obj_ptr, double x)
 //
 // Same as above, but locates rising edges instead of peaks
 //
+// if <x> == 0 then a default threshold is used that is meant to find an edge in a phase time-series
+//             which is essentially a fraction (default 2/3) of a turn (2*pi)
+// else        the value of x with be used for the threshold
+//
 {
     if (!nodes_of_interest::is_valid())
         return NAN;
@@ -821,8 +825,8 @@ double match_r_edg  (void *obj_ptr, double x)
     do {
         unsigned next;
         unsigned edge_type;
-        double tx = ts_ptr->edge_search(imin, imax, edge_search_min_chg * 2.0 * M_PI, edge_search_t_win,
-                                        edge_type, next);
+        double tx = ts_ptr->edge_search(imin, imax, (x == 0.0) ? edge_search_min_chg * 2.0 * M_PI : x,
+                                        edge_search_t_win, edge_type, next);
         
         if (tx < 0.0)
             break;
@@ -858,8 +862,8 @@ double match_f_edg  (void *obj_ptr, double x)
     do {
         unsigned next;
         unsigned edge_type;
-        double tx = ts_ptr->edge_search(imin, imax, edge_search_min_chg * 2.0 * M_PI, edge_search_t_win,
-                                        edge_type, next);
+        double tx = ts_ptr->edge_search(imin, imax, (x == 0.0) ? edge_search_min_chg * 2.0 * M_PI : x,
+                                        edge_search_t_win, edge_type, next);
         
         if (tx < 0.0)
             break;
@@ -894,8 +898,8 @@ double match_a_edg  (void *obj_ptr, double x)
     do {
         unsigned next;
         unsigned edge_type;
-        double tx = ts_ptr->edge_search(imin, imax, edge_search_min_chg * 2.0 * M_PI, edge_search_t_win,
-                                        edge_type, next);
+        double tx = ts_ptr->edge_search(imin, imax, (x == 0.0) ? edge_search_min_chg * 2.0 * M_PI : x,
+                                        edge_search_t_win, edge_type, next);
         
         if (tx < 0.0)
             break;

@@ -39,7 +39,7 @@ const uint64_t  bef_pnt_squashed = 0x0004ull;   // This was a pass, but was turn
                                                 // fail from a closer evaluation. This can happen because
                                                 // the pass region may not be convex. Squashing points 
                                                 // is a way to discared non-convex points
-const uint64_t  bef_pnt_outlier  = 0x0008ull;   // This point was a pss, but is considered to be an outlier
+const uint64_t  bef_pnt_outlier  = 0x0008ull;   // This point was a pass, but is considered to be an outlier
                                                 // because it is too far from the consensus ellipsoid
 const uint64_t  bef_convexified  = 0x0010ull;   // Filtered out via the convexify heuristic
 
@@ -201,3 +201,5 @@ public:
 
 double vect_scalar_product(const double *va, const double *vb, unsigned n_dim);
 void vect_normalize(double *vect, unsigned n_dim);
+
+extern const double min_fs_excess;

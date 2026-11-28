@@ -295,3 +295,39 @@ int main(int argc, char *argv[])
 
     exit(0);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// Misc: facility to alter some global variables
+//
+struct alterable_globals {
+    const char    *var_name;    // name by which the glable shall be accessibe
+    double  *var_pntr;          // pointer to the variable
+    double  min_val, max_val;   // range limit
+};
+
+static alterable_globals alt_glbl[] = {
+    {"edge_search_t_win", &edge_search_t_win, 1.0e-15, 1.0},
+    {nullptr, nullptr, 0.0, 0.0}
+};
+
+int set_global_constant(const char *name, double value)
+//
+// There are some global variable that have sensible defaults, but that need to be
+// changed for some special cases. This mechanism allows a constant parameter to be used 
+// for this purpose.
+//
+// Return != 0 on failure
+//
+{
+    for (unsigned i = 0; alt_glbl[i].var_name != nullptr; i++)
+        if (!strcmp(alt_glbl[i].var_name, name)) {
+            // name matched. now check range
+            if ((value < alt_glbl[i].min_val) || (value > alt_glbl[i].max_val))
+                return 2;       // value out of bounds
+            *(alt_glbl[i].var_pntr) = value;
+            return 0;
+        }
+        
+    return 1;                   // not found!
+}

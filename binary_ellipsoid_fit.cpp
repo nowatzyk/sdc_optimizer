@@ -261,7 +261,7 @@ void bin_ellipsoid_fit::run(const bef_plan &plan)
             //
             char buf[64];
             sprintf(buf, "bef_e_planes_%u", i);
-            print_all(buf, 0.2);
+            print_all(buf, 0.75);
         }
 #endif
     }
@@ -1052,14 +1052,17 @@ unsigned  bin_ellipsoid_fit::min_param_recovery(double *p_ptr, unsigned sans_a)
     if ((sans_a) ? bef_param_ok_sa (p_ptr, n_dim) : bef_param_ok (p_ptr, n_dim))
         return 1;                               // Nothing wrong with the parameters
 
-    switch (get_bef_param_nOK_reason()) {
-        
-        case bef_PnOK_min_a:
-        case bef_PnOK_max_a:
-        case (bef_PnOK_min_a | bef_PnOK_max_a):
-            p_ptr[n_e_params-1] = 50.0;         // Back off <a>
-            break;                              // That's all 
-            
+    unsigned rc = get_bef_param_nOK_reason();
+    
+    if (rc & (bef_PnOK_min_a | bef_PnOK_max_a)) {
+        p_ptr[n_e_params-1] = 50.0;             // easy: Back off <a>
+        rc &= ~3;
+        if (rc == 0)
+            return 1;
+    }
+    
+    switch (rc) {
+
         case bef_PnOK_f0_esc:
         case bef_PnOK_f1_esc: {
             for (unsigned i = 0; i < n_dim; i++) {
@@ -1117,7 +1120,7 @@ unsigned  bin_ellipsoid_fit::min_param_recovery(double *p_ptr, unsigned sans_a)
             for (unsigned i = 0; i < n_dim; i++)
                 d[i] = p_ptr[1 + i] - p_ptr[1 + n_dim + i];
             double f_dist = sqrt(vect_scalar_product(d, d, n_dim));
-            p_ptr[0] = 1.01 * f_dist; // set focal 1% above min (Note: this case should not really happen in this context)
+            p_ptr[0] = (1.0 + min_fs_excess * 1.01) * f_dist; // set focal 1% above min (Note: this case should not really happen in this context)
             break;
         }
         
@@ -1235,7 +1238,7 @@ int bin_ellipsoid_fit::solve()
     double best_res = solutions[0].end_res;
     int s_sel = -1;
     for (unsigned i = 0; i < solutions.size(); i++) {
-        if (solutions[i].end_res > (1.1 * s_sel))
+        if (solutions[i].end_res > (1.1 * best_res))
             break;                              // Only consider solution within 10% of best
         if (solutions[i].ec >= 0) {             // Found a good solution that does not need fixing
             s_sel = i;
@@ -1401,43 +1404,39 @@ void bin_ellipsoid_fit::reject_outliers()
     // by rejecting points that do not fit well. However this is a dicy preposition: it can easily succomb to
     // confirmation bias. Hence the fraction of data points to be rejected as outliners should be small.
     //
-    // The outlier rejection ranks data point by the absolute difference between the fitted value and the 
-    // actual value. It considers all data points, including those that previouslu were rejected as outliers.
+    // The outlier rejection ranks data points by the absolute difference between the fitted value and the 
+    // actual value. It considers all data points, including those that previously were rejected as outliers.
     // The <otlier_fac> fraction of points will then be marked as outlier 
     //
     // Pre-requisite: there must have been a successfull lsq-fit
     //
 {
-    assert((0.0 <= outlier_frac) && (outlier_frac <= 1.0));
-    unsigned n_out = (unsigned) floor((double)(exp_pnts->size()) * outlier_frac);
-    if (n_out < 1)
-        return;                                 // Nothing to do: no outliers
-                                                // Note: the number of data points is increasing in each
-                                                // iteration, so n_out will be monotonically increasing.
-                                                // Thus if n_out is 0, then there cannot be any outliers so far,
-                                                // hence it is unnecessary to clear the outlier flags.
-    assert(n_out < exp_pnts->size());
+    assert((0.0 <= outlier_frac) && (outlier_frac <= 0.5));     // Note: 50% would be way too much
 
     outlier_rec *o_rec = new outlier_rec[exp_pnts->size()];
     
-    unsigned noc = 0;
+    unsigned noc = 0;                           // #of outlier candidates
+    unsigned n_pnts =0;                         // #of points that are not synthetic or squashed
+    
     for (unsigned i = 0; i < exp_pnts->size(); i++) {
         exp_pnts->meta(i) &= ~bef_pnt_outlier;  // clear previous outlier designation
         
         if ((exp_pnts->meta(i) & (bef_pnt_synth | bef_pnt_squashed)) != 0ull)
             continue;                           // synthetic or squashed points are never outliers
-            
+        
+        n_pnts++;                               // a point that was derived from the circuit
+        
 #ifdef _BIN_EFIT_PASS_ONLY_OUTLIER_
+        //
+        // Note: it may be a good idea to consider only points with a passing value for being an outlier
+        //       on the grounds that that is the conservative thing to do and because the most likely
+        //       source for ouliers are passing regions that are either not convex or are disconnected
+        //       neither are good design points.
+        //
         if ((exp_pnts->meta(i) & bef_pnt_value) == 0ull)
             continue;                           // Fails are not considered outliers
 #endif
 
-        //
-        // Note: it may be a good idea to consider only points with a passing value for being an outlier
-        //       on the grounds that that is the conservative thing to do and because the most likely
-        //       source for ouliers are passing regions that are eithernot convex or are disconnected
-        //       neither are good design points.
-        //
         double f_act = (exp_pnts->meta(i) & bef_pnt_value) ? 1.0 : 0.0;  // actual value
         double f_fit = e_fit->eval(exp_pnts->value(i)); // fitted value
         
@@ -1445,11 +1444,14 @@ void bin_ellipsoid_fit::reject_outliers()
         o_rec[noc].ep_index = i;
         noc++;                                  // one more outlier candidate
     }
-    
-    assert(noc > n_out);                        // It doesn't make sense to have more outliers to remove
-                                                // than there are outlier candidates!
-    
+
+    // sort outliers by their discrepancy: worse first
     qsort(o_rec, noc, sizeof(outlier_rec), oulier_key);
+    
+    unsigned n_out = (unsigned) floor(((double) n_pnts) * outlier_frac); // #of outliers
+    
+    if (n_out > noc)
+        n_out = noc;                            // limit to the outlier fraction (unlikely)   
     
     for (unsigned i = 0; i < n_out; i++)        // Mark the new set of outliers
         exp_pnts->meta(o_rec[i].ep_index) |= bef_pnt_outlier;

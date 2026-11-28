@@ -162,4 +162,6 @@ extern unsigned     n_josim_runs;
 extern double       sim_time_start;
 extern double       sim_time_incr;
 
+extern double       edge_search_t_win;
+
 double sim_time(double n);      // returns simulation time for fractional row n
