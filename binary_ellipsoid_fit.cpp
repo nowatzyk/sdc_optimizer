@@ -5,6 +5,7 @@
 //
 
 #include "binary_ellipsoid_fit.h"
+#include <string>
 
 const unsigned n_lm_iteration = 200;            // Max #of of iteration for the LM solver
 
@@ -275,6 +276,7 @@ void bin_ellipsoid_fit::run(const bef_plan &plan)
             char buf[64];
             sprintf(buf, "bef_e_planes_%u", i);
             print_all(buf, 0.75);
+            prints_all(buf, 0.75);
         }
 #endif
     }
@@ -1243,10 +1245,14 @@ int bin_ellipsoid_fit::solve()
     qsort(solutions.data(), solutions.size(), sizeof(lm_solution), solution_key);
     
 #ifdef _BIN_EFIT_DEBUG_
-    for (unsigned i = 0; i < solutions.size(); i++)
-        printf(">>> %s%2u: cr=%10.6lg ni=%3u ec=%2d ai=%5.2lg da=%5.2lg\n",
+    for (unsigned i = 0; i < solutions.size(); i++) {
+        double p_ip = 0.0, p_if = 0.0, p_op = 0.0, p_of = 0.0;
+        get_e_fit_stats(solutions[i].param_final, p_ip, p_if, p_op, p_of);
+        printf(">>> %s%2u: cr=%10.6lg ni=%3u ec=%2d ai=%5.2lg da=%5.2lg  ip=%6.2lf if=%6.2lf op=%6.2lf of=%6.2lf\n",
                (solutions[i].a_init > 0.0) ? "SA" : "S ", i, solutions[i].end_res, solutions[i].n_iter,
-               solutions[i].ec, solutions[i].a_init, solutions[i].a_incr);
+               solutions[i].ec, solutions[i].a_init, solutions[i].a_incr,
+               p_ip, p_if, p_op, p_of);
+    }
 #endif
 
     //
@@ -1652,6 +1658,41 @@ int bin_ellipsoid_fit::build_wall(unsigned n)
 // Misc. debugging and visualization functions
 //
 
+void bin_ellipsoid_fit::get_e_fit_stats (const double *e_param,
+                                         double &perc_ip, double &perc_if, double &perc_op, double &perc_of)
+//
+// Given a parameter set for an hyper-ellipsoid, it counts the number of simulation generated points
+// (the is not including synthetic ones) that are inside/outside and have passed/failed
+//
+// The result of these 4 categories is reported as percent, adding to a total of 100
+//
+{
+    unsigned cnt[4] = {0,0,0,0};
+
+    for (unsigned i = 0; i < exp_pnts->size(); i++) {
+        unsigned meta = exp_pnts->meta(i);
+        if (meta & bef_pnt_synth)
+            continue;                       // skip synthetic points
+            
+        unsigned p_type = (meta & bef_pnt_value) != 0;
+        
+        if (is_inside_ellipsoid (e_param, n_dim, exp_pnts->value(i)))
+            p_type |= 2;
+        
+        cnt[p_type] += 1;
+    }
+    
+    unsigned n_total = cnt[0] + cnt[1] + cnt[2] + cnt[3];
+    if (n_total <= 0)
+        return;                                 // No points: pointless!
+        
+    double t = 100.0 / (double) n_total;
+    perc_ip = t * (double) cnt[3];
+    perc_if = t * (double) cnt[2];
+    perc_op = t * (double) cnt[1];
+    perc_of = t * (double) cnt[0];
+}
+
 static const unsigned n_ellipsoid_pnts = 100;   // #of points to use when plotting an ellipsoid
 
 void  bin_ellipsoid_fit::print_a_point_ec(FILE *of, const double *pnt, const double *off, double d)
@@ -1747,162 +1788,319 @@ void  bin_ellipsoid_fit::print_elliosoid(char *fn, unsigned x, unsigned y)
     fclose(of);
 }
 
-static const unsigned print_all_boarder = 50;
-static const unsigned print_all_s_size = 1000;      // size of one sub-plot: 50pxl boarder, 1000x1000 work
-static const double   print_all_dot_size = 20.0;
+///////////////////////////////////////////////////////////////////////////////////////////////////
+//
+// PostScript debug plots of all 2D projections
+//
+// Both plots have one panel per ordered pair of dimensions (ix, iy), ix != iy, laid out on an
+// n_dim x n_dim grid. Panels are cuts through the ellipsoid centre; points further from the cutting
+// plane than <z_cut_off> (as a fraction of the largest such distance) are omitted, and the dot size
+// shrinks with that distance.
+//
+//  print_all()  -> <bfn>_all.ps : "projection" plot. The ellipse is the intersection of the ellipsoid
+//                  with the cutting plane. Inside points are plain projections; outside points are
+//                  placed outside the drawn ellipse at their distance from the shell. The panels with
+//                  iy < ix show the same points mirrored at the shell (inside <-> outside).
+//  prints_all() -> <bfn>_pro.ps : "polar" plot. A point's angle is its direction from the centre in the
+//                  (ix, iy) plane; its radius encodes either the distance to the shell (iy > ix: inner
+//                  circle = shell, outer circle = most distant point) or the disparity between fitted
+//                  and actual value (iy < ix: inner circle = no disparity).
+//
+// Geometry note: the ellipsoid is defined in ellipsoid coordinates, where dimensions >= 2 are scaled
+// about the centre by s[j] (see is_inside_ellipsoid()). ellipsoid_intersect() works in those coordinates,
+// so every distance that is compared with a shell distance is computed there; positions are converted
+// back to parameter coordinates (divide the displacement by s[j]) only for drawing.
+//
+
+static const unsigned print_all_boarder   = 50;
+static const unsigned print_all_s_size    = 1000;   // size of one sub-plot: 50pxl boarder, 1000x1000 work
+static const double   print_all_dot_size  = 20.0;
+static const bool     print_all_synthetic = false;  // if true, draw synthetic points in grey (there can be
+                                                    // tens of thousands of them, mostly on the p-box surface)
+
+const double disparity_map_exp = 0.333333;      // Disparity map exponent: it controls the expansion of the
+                                                // disparity map near 0. If set to 1, a linear map is used.
+                                                // A value of less than 1 (but >0) will cause the region near
+                                                // 0 to expand while compressing the region for larger discreancies.
+                                                // A value of 0.3333 is essentially taking the cube-root. The
+                                                // disparity is a value of x in [0,1] that is maped on the the same
+                                                // interval. Hence any exponent < 1, will have the desired effect. Smaller
+                                                // exponents expand more agressively.
+
+static const char *point_rgb(uint64_t meta)
+//
+// Dot colour for a point, or nullptr if the point is not drawn. Flags are tested by priority, so every
+// flag combination gets a colour (the old exact-match switch dropped e.g. pass|outlier|convexified).
+//
+{
+    if (meta & bef_pnt_synth)
+        return print_all_synthetic ? "0.6 0.6 0.6" : nullptr;  // grey
+    if (meta & (bef_pnt_outlier | bef_pnt_squashed))
+        return "0 0 1";                                         // blue: outlier or squashed
+    if (meta & bef_convexified)
+        return "1 0 1";                                         // purple: convexified
+    return (meta & bef_pnt_value) ? "0 1 0" : "1 0 0";          // green: pass, red: fail
+}
 
 void bin_ellipsoid_fit::print_all(char *bfn, double z_cut_off)
-//
-// Produces a postsctiop plot of all 2D projections
-//
 {
-    char *buf = new char[10 + strlen(bfn)];
-    sprintf(buf, "%s_all.ps", bfn);
-    FILE *ofp = fopen(buf, "w");
-    assert (ofp);
-    delete [] buf;
-    
-    fprintf(ofp, "%%!PS-Adobe-2.0\n");
-    fprintf(ofp, "%%%%Title: %s all 2d projections\n", bfn);
-    fprintf(ofp, "%%%%BoundingBox: 0 0 %u %u\n", (print_all_s_size + 2 * print_all_boarder) * n_dim,
+    plot_panels(bfn, "_all.ps", z_cut_off, false);
+}
+
+void bin_ellipsoid_fit::prints_all(char *bfn, double z_cut_off)
+{
+    plot_panels(bfn, "_pro.ps", z_cut_off, true);
+}
+
+void bin_ellipsoid_fit::plot_panels(const char *bfn, const char *suffix, double z_cut_off, bool polar)
+{
+    std::string fn = std::string(bfn) + suffix;
+    FILE *of = fopen(fn.c_str(), "w");
+    assert(of != nullptr);
+
+    const double sz    = (double) print_all_s_size;
+    const double pitch = (double) (print_all_s_size + 2 * print_all_boarder);
+
+    fprintf(of, "%%!PS-Adobe-2.0\n");
+    fprintf(of, "%%%%Title: %s all 2d projections\n", bfn);
+    fprintf(of, "%%%%BoundingBox: 0 0 %u %u\n", (print_all_s_size + 2 * print_all_boarder) * n_dim,
             (print_all_s_size + 2 * print_all_boarder) * n_dim);
-
-    fprintf(ofp, "/adot {\nnewpath\n 0 360 arc\nclosepath\nfill\n} def\n"); // makes a dot: x y r adot
+    fprintf(of, "/adot {\nnewpath\n 0 360 arc\nclosepath\nfill\n} def\n"); // makes a dot: x y r adot
 
     //
-    // Generate the sub-plots
+    // Step 1: per-point geometry. None of it depends on the panel, so it is computed once per plot
+    //         rather than once per panel (the old code did n_dim*(n_dim-1) ellipsoid_intersect() calls
+    //         per point, each with two heap allocations).
     //
+    const unsigned n_pts = exp_pnts->size();
+    std::vector<double> cntr(n_dim), s(n_dim, 1.0);
+    for (unsigned j = 0; j < n_dim; j++) {
+        cntr[j] = 0.5 * (e_params[1 + j] + e_params[1 + n_dim + j]);
+        if (j >= 2)
+            s[j] = e_params[1 + 2*n_dim + (j - 2)];
+    }
+
+    std::vector<double> u(n_pts * n_dim);       // unit direction centre -> point   (ellipsoid coordinates)
+    std::vector<double> d_pnt(n_pts);           // distance centre -> point         (ellipsoid coordinates)
+    std::vector<double> d_shl(n_pts, -1.0);     // distance centre -> shell along u (ellipsoid coordinates)
+                                                // (< 0: point is at the centre, has no direction, not drawn)
+    std::vector<double> r2(n_pts);              // squared distance centre -> point (parameter coordinates)
+    std::vector<double> fit;                    // fitted value (polar plot only)
+    if (polar)
+        fit.resize(n_pts);
+    double dr_max = 0.0;                        // largest d_pnt
+
+    for (unsigned i = 0; i < n_pts; i++) {
+        const double *p = exp_pnts->value(i);
+        double *ui = &u[i * n_dim];
+        double d = 0.0, r = 0.0;
+        for (unsigned j = 0; j < n_dim; j++) {
+            double t = p[j] - cntr[j];
+            r += t * t;
+            ui[j] = t * s[j];                   // displacement in ellipsoid coordinates
+            d += ui[j] * ui[j];
+        }
+        d = sqrt(d);
+        r2[i] = r;
+        d_pnt[i] = d;
+        if (d < 1.0e-12)
+            continue;                           // (the old code asserted here: a debug plot should not abort a run)
+        for (unsigned j = 0; j < n_dim; j++)
+            ui[j] /= d;
+        int ec = ellipsoid_intersect(e_params, n_dim, cntr.data(), ui, d_shl[i]);
+        assert((ec == 0) && (d_shl[i] > 1.0e-20));
+        dr_max = fmax(dr_max, d);
+        if (polar)
+            fit[i] = bef_function_ptr[0](p, e_params, n_dim);
+    }
+
+    //
+    // Step 2: the panels
+    //
+    std::vector<double> dir(n_dim, 0.0);        // scratch direction; all-zero between uses
+    std::vector<double> q(n_dim);               // scratch point (parameter coordinates)
+
     for (unsigned iy = 0; iy < n_dim; iy++)
-        for (unsigned ix = 0; ix < n_dim; ix++)
-            if (ix != iy)
-                print_one (ix, iy, ofp, z_cut_off);
-    
-    fprintf(ofp, "showpage\n");
-    fprintf(ofp, "%%EOF\n");
-    fclose(ofp);
+        for (unsigned ix = 0; ix < n_dim; ix++) {
+            if (ix == iy)
+                continue;
+            const double xo = (double) ix * pitch + (double) print_all_boarder;
+            const double yo = (double) iy * pitch + (double) print_all_boarder;
+            const bool lower = iy < ix;         // mirrored (projection) / disparity (polar) panels
+
+            if (polar) {
+                //
+                // Reference circles: shell (or zero disparity) at 1/4, outermost point at 1/2 the panel size
+                //
+                fprintf(of, "0 0 0 setrgbcolor\n0.5 setlinewidth\n");
+                for (double rad : {0.25, 0.5})
+                    fprintf(of, "newpath\n%.3lf %.3lf %.3lf 0 360 arc\nclosepath\nstroke\n",
+                            xo + 0.5 * sz, yo + 0.5 * sz, rad * sz);
+            } else {
+                //
+                // Panel border (black) and ellipse (red)
+                //
+                fprintf(of, "0 0 0 setrgbcolor\n0.5 setlinewidth\nnewpath\n");
+                fprintf(of, "%.3lf %.3lf moveto\n", xo, yo);
+                fprintf(of, "%.3lf %.3lf lineto\n", xo + sz, yo);
+                fprintf(of, "%.3lf %.3lf lineto\n", xo + sz, yo + sz);
+                fprintf(of, "%.3lf %.3lf lineto\n", xo, yo + sz);
+                fprintf(of, "closepath\nstroke\n");
+
+                fprintf(of, "1 0 0 setrgbcolor\nnewpath\n");
+                double dt = (2.0 * M_PI) / (double) (n_ellipsoid_pnts - 1);
+                // It is intended that the first and last point overlap so that the line is closed
+                for (unsigned k = 0; k < n_ellipsoid_pnts; k++) {
+                    sincos(dt * (double) k, &dir[iy], &dir[ix]);
+                    double dist;
+                    int ec = ellipsoid_intersect(e_params, n_dim, cntr.data(), dir.data(), dist);
+                    assert(ec == 0);
+                    double x = cntr[ix] + dist * dir[ix] / s[ix];   // back to parameter coordinates
+                    double y = cntr[iy] + dist * dir[iy] / s[iy];
+                    fprintf(of, "%.3lf %.3lf %s\n", xo + x * sz, yo + y * sz, (k == 0) ? "moveto" : "lineto");
+                }
+                dir[ix] = dir[iy] = 0.0;
+                fprintf(of, "closepath\nstroke\n");
+            }
+
+            //
+            // Largest distance of any point from the cutting plane (parameter coordinates)
+            //
+            double dz_max = 1.0e-6;             // just to prevent dz_max from being 0
+            for (unsigned i = 0; i < n_pts; i++) {
+                const double *p = exp_pnts->value(i);
+                double tx = p[ix] - cntr[ix], ty = p[iy] - cntr[iy];
+                dz_max = fmax(dz_max, sqrt(fmax(0.0, r2[i] - tx*tx - ty*ty)));
+            }
+
+            const char *cur_rgb = nullptr;      // only emit setrgbcolor when the colour changes
+            for (unsigned i = 0; i < n_pts; i++) {
+                const char *rgb = point_rgb(exp_pnts->meta(i));
+                if ((rgb == nullptr) || (d_shl[i] < 0.0))
+                    continue;
+
+                const double *p  = exp_pnts->value(i);
+                const double *ui = &u[i * n_dim];
+                const double  ds = d_shl[i];
+                double        dp = d_pnt[i];
+                bool      inside = ds >= dp;
+                double x, y;                    // dot position (page coordinates)
+                double z2;                      // squared distance from the cutting plane
+
+                {
+                    double tx = p[ix] - cntr[ix], ty = p[iy] - cntr[iy];
+                    z2 = r2[i] - tx*tx - ty*ty;
+                }
+
+                if (polar) {
+                    double radius;
+                    if (lower) {
+                        //
+                        // Disparity: 0 = fit says fail, actual pass; 0.5 = agreement; 1 = fit says pass, actual fail
+                        //
+                        double actual = (exp_pnts->meta(i) & bef_pnt_value) ? 1.0 : 0.0;
+                        double t = fit[i] - actual;             // in [-1,1]
+                        radius = 0.5 * (1.0 + copysign(pow(fabs(t), disparity_map_exp), t));
+                    } else if (inside) {
+                        radius = 0.5 * dp / ds;                 // [0, shell]     -> [0, 0.5]
+                    } else {
+                        radius = 0.5 * (1.0 + (dp - ds) / (dr_max - ds));  // (shell, dr_max] -> (0.5, 1]
+                                                                // (dr_max >= dp > ds, so no division by 0)
+                    }
+                    double tx = p[ix] - cntr[ix], ty = p[iy] - cntr[iy];
+                    double t = sqrt(tx*tx + ty*ty);
+                    if (t < 1e-20)
+                        continue;                               // skip polar points
+                    x = xo + 0.5 * (1.0 + radius * tx / t) * sz;
+                    y = yo + 0.5 * (1.0 + radius * ty / t) * sz;
+
+                } else {
+                    if (lower) {
+                        //
+                        // Mirror the point at the shell for a different perspective of the same data:
+                        // [0, ds] is mapped linearly to/from [ds, dr_max]
+                        //
+                        if (ds >= dr_max)
+                            continue;           // shell beyond all points: only when most of the ellipsoid
+                                                // is outside the p-box; simply dropped
+                        if (inside)
+                            dp = ds + (ds - dp) * (dr_max - ds) / ds;
+                        else
+                            dp = ds - (dp - ds) * ds / (dr_max - ds);
+                        inside = !inside;
+
+                        bool out_of_box = false;
+                        z2 = 0.0;
+                        for (unsigned j = 0; j < n_dim; j++) {
+                            q[j] = cntr[j] + ui[j] * dp / s[j];  // back to parameter coordinates
+                            if ((q[j] < 0.0) || (q[j] > 1.0)) {
+                                out_of_box = true;
+                                break;
+                            }
+                            if ((j != ix) && (j != iy))
+                                z2 += (q[j] - cntr[j]) * (q[j] - cntr[j]);
+                        }
+                        if (out_of_box)
+                            continue;           // the mirrored point is outside of the p-box: skip it
+                    } else {
+                        q[ix] = p[ix];
+                        q[iy] = p[iy];
+                    }
+
+                    if (inside) {
+                        //
+                        // Inside points are simply projected onto the plane
+                        //
+                        x = xo + q[ix] * sz;
+                        y = yo + q[iy] * sz;
+                    } else {
+                        //
+                        // Outside points would often land inside the drawn ellipse if simply projected.
+                        // Instead they are placed outside it, along their in-plane direction, at their
+                        // distance from the shell.
+                        //
+                        double wx = ui[ix], wy = ui[iy];
+                        double t = sqrt(wx*wx + wy*wy);
+                        if (t < 1e-20)
+                            continue;           // skip directions that are essentially perpendicular
+                        dir[ix] = wx / t;
+                        dir[iy] = wy / t;
+                        double d2pe;            // distance from centre to the drawn ellipse
+                        int ec = ellipsoid_intersect(e_params, n_dim, cntr.data(), dir.data(), d2pe);
+                        assert(ec == 0);
+                        t = d2pe + (dp - ds);   // add the distance to the shell
+                        double px = cntr[ix] + dir[ix] * t / s[ix];  // back to parameter coordinates
+                        double py = cntr[iy] + dir[iy] * t / s[iy];
+                        dir[ix] = dir[iy] = 0.0;
+                        if ((px < 0.0) || (px > 1.0) || (py < 0.0) || (py > 1.0))
+                            continue;           // the point is ouside of the p-box
+                        x = xo + px * sz;
+                        y = yo + py * sz;
+                    }
+                }
+
+                //
+                // Dot size from the normalised distance to the cutting plane
+                //
+                double z = fmin(1.0, sqrt(fmax(0.0, z2)) / dz_max);
+                if (z > z_cut_off)
+                    continue;                   // Ignore data points if they are too far from the cut plane
+                double radius = (z < 0.01) ? print_all_dot_size     // map it to a log-like function
+                                           : -0.5 * print_all_dot_size * log10(z);
+
+                if (rgb != cur_rgb) {
+                    fprintf(of, "%s setrgbcolor\n", rgb);
+                    cur_rgb = rgb;
+                }
+                fprintf(of, "%.3lf %.3lf %.3lf adot\n", x, y, radius);
+            }
+        }
+
+    fprintf(of, "showpage\n");
+    fprintf(of, "%%EOF\n");
+    fclose(of);
 }
 
-void bin_ellipsoid_fit::print_one(unsigned ix, unsigned iy, FILE *of, double z_cut_off)
-{
-    double xo = (double) ix * (double) (print_all_s_size + 2 * print_all_boarder) + (double) print_all_boarder;
-    double yo = (double) iy * (double) (print_all_s_size + 2 * print_all_boarder) + (double) print_all_boarder;
-    
-    //
-    // Plot boarder
-    //
-    fprintf(of, "0 0 0 setrgbcolor\n0.5 setlinewidth\nnewpath\n");
-    fprintf(of, "%.3lf %.3lf moveto\n", xo, yo);
-    fprintf(of, "%.3lf %.3lf lineto\n", xo + (double) print_all_s_size, yo);
-    fprintf(of, "%.3lf %.3lf lineto\n", xo + (double) print_all_s_size, yo + (double) print_all_s_size);
-    fprintf(of, "%.3lf %.3lf lineto\n", xo, yo + (double) print_all_s_size);
-    fprintf(of, "closepath\nstroke\n");
-    
-    //
-    // Plot ellipsoid in red
-    //
-    fprintf(of, "1 0 0 setrgbcolor\n0.5 setlinewidth\nnewpath\n");
-    
-    double cntr[n_dim];
-    double dir[n_dim];
-    for (unsigned i = 0; i < n_dim; i++)  {     // Find center of ellipsoid
-        cntr[i] = (e_params[1 + i] + e_params[1 + n_dim + i]) * 0.5;
-        dir[i] = 0.0;
-    }
-
-    double t = 0.0;
-    double dt = (2.0 * M_PI) / (double) (n_ellipsoid_pnts - 1);
-    // It is intended that the first and last point overlap so that the line is closed
-    
-    for (unsigned i = 0; i < n_ellipsoid_pnts; i++) {
-        sincos(t, dir + iy, dir + ix);
-        double dist;
-        int ec = ellipsoid_intersect(e_params, n_dim, cntr, dir, dist);
-        assert(ec == 0);
-        
-        double x = cntr[ix] + dist * dir[ix];
-        if (ix >= 2) 
-            x = (x - cntr[ix]) / e_params[1 + 2*n_dim + (ix - 2)] + cntr[ix];
-        
-        double y = cntr[iy] + dist * dir[iy];
-        if (iy >= 2) 
-            y = (y - cntr[iy]) / e_params[1 + 2*n_dim + (iy - 2)] + cntr[iy];
-
-        fprintf(of, "%.3lf %.3lf %s\n", xo + x * (double) print_all_s_size, yo + y * (double) print_all_s_size,
-                (i == 0) ? "moveto" : "lineto");
-        t += dt;
-    }
-    fprintf(of, "closepath\nstroke\n");
-    
-    //
-    // Plot the data points:
-    //
-    double dz_max = 1.0e-6;             // just to prevent dz_max from being 0
-    for (unsigned i = 0; i < exp_pnts->size(); i++) {   // Look for the max distance from the cutting plane
-        double z = 0.0;
-        for (unsigned j = 0; j < n_dim; j++) {
-            if ((j == ix) || (j == iy)) continue;
-            double t =  exp_pnts->value(i)[j] - cntr[j];
-            z += t * t;
-        }
-        z = sqrt(z);            // is distance to the plane of the ellipsoid/projection-plane cut
-        dz_max = fmax(z, dz_max);
-    }
-    
-    for (unsigned i = 0; i < exp_pnts->size(); i++) {
-        
-        // The upper left triangulr set of plots shoe only the inside points,
-        // while the other set only show the outside points.
-        if ((ix < iy) != is_inside_ellipsoid(e_params, n_dim, exp_pnts->value(i)))
-            continue;
-        
-        double z = 0.0;
-        for (unsigned j = 0; j < n_dim; j++) {
-            if ((j == ix) || (j == iy)) continue;
-            double t =  exp_pnts->value(i)[j] - cntr[j];
-            z += t * t;
-        }
-        z = sqrt(z);                // is distance to the plane of the ellipsoid/projection-plane cut
-        
-        z = fmin(1.0, z / dz_max);  // Normalize z to be in [0,1]
-        
-        if (z > z_cut_off)
-            continue;               // Ignore data points if they are too far from the cut plane
-        
-        if (z < 0.01) z = print_all_dot_size;                   // map it to a log-like function of the distance
-        else z = -print_all_dot_size * log10(z) * 0.5;
-
-        switch (exp_pnts->meta(i)) {
-            case 0:                     // Plain fail
-                fprintf(of, "1 0 0 setrgbcolor\n");             // Red dot 
-                break;
-                
-            case bef_pnt_value:         // Plain pass
-                fprintf(of, "0 1 0 setrgbcolor\n");             // Green dot 
-                break;
-                
-            case bef_pnt_squashed:      // Squashed or outlier
-            case bef_pnt_squashed | bef_pnt_value:
-            case bef_pnt_outlier:
-            case bef_pnt_outlier | bef_pnt_value:
-                fprintf(of, "0 0 1 setrgbcolor\n");             // Blue dot
-                break;
-                
-            case bef_convexified:       // convexified
-            case bef_convexified | bef_pnt_value:
-                fprintf(of, "1 0 1 setrgbcolor\n");             // Purple dot
-                break;
-                
-            default:
-                continue;                                       // Ignore other
-        }
-        
-        // Tbd
-        double x = xo + exp_pnts->value(i)[ix] * (double) print_all_s_size;
-        double y = yo + exp_pnts->value(i)[iy] * (double) print_all_s_size;
-        
-        fprintf(of, "%.3lf %.3lf %.3lf adot\n", x, y, z);       // z is the radius of the dot
-    }
-}
 
 void  bin_ellipsoid_fit::print_e_major_axis(char *fn)
 {

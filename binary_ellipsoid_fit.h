@@ -160,12 +160,15 @@ class bin_ellipsoid_fit {
 
     void                print_all(char *bfn, double z_cut_off = 1.0);   // Yet another debugging aid:
                                                 // Draws all ellipsoids in unscaled [0,1] space for all dimension pairs
-    void                print_one(unsigned ix, unsigned iy, FILE *of, double z_cut_off);  // used by above
-    
+    void                prints_all(char *bfn, double z_cut_off = 1.0);  // dito, polar plot (shell distance/disparity)
+    void                plot_panels(const char *bfn, const char *suffix, double z_cut_off, bool polar);
+                                                // common implementation of the above two
+
     void                print_a_point(FILE *of, const double *pnt, const double *off = nullptr, double d = 0.0);
     void                print_a_point_ec(FILE *of, const double *pnt, const double *off = nullptr, double d = 0.0);
                                                 // same, but in ellipsoid coordinates: scalling is applied
-
+    void                get_e_fit_stats(const double *e_param, // basic stat info
+                                       double &perc_ip, double &perc_if, double &perc_op, double &perc_of);
 public:
     //
     // Constructor: allocate data structures, validate the start point, and
